@@ -81,9 +81,10 @@ async function demoRoute(req,res,path){
   const token=await small(req);
   if(typeof token!=='string'||!/^[A-Za-z0-9_-]{43}$/.test(token))return send(res,403,'Невалидна покана.');
   const hash=createHash('sha256').update(token).digest('hex');
-  if(!secretIs(hash,cfg.hash)&&!secretIs(hash,demoTestHashes[role]||''))return send(res,403,'Невалидна покана.');
   const s=mint();
-  if((await kv('EVAL',demoRedeem,'2',demoKey('used',role,token),demoKey('session',role,s),String(ttl)))!==1)return send(res,403,'Поканата вече е използвана или е изтекла.');
+  const legacy=secretIs(hash,cfg.hash)||secretIs(hash,demoTestHashes[role]||'');
+  const accepted=legacy?await kv('EVAL',demoRedeem,'2',demoKey('used',role,token),demoKey('session',role,s),String(ttl)):await kv('EVAL',claimIssuedLua,'2',issuedKey(role,token),demoKey('session',role,s),String(ttl));
+  if(accepted!==1)return send(res,403,'Поканата вече е използвана, изтекла или невалидна.');
   return send(res,200,'ok','text/plain; charset=utf-8',{'Set-Cookie':demoCookie(role)+'='+s+'; Path=/; Max-Age='+ttl+'; Secure; HttpOnly; SameSite=Lax'});
  }
  return send(res,405,'Методът не е разрешен.');
@@ -123,8 +124,58 @@ async function runDemoChecks(port){
  }
 }
 
+
+/* Owner-only distribution portal, separate from recipient activation. */
+const ownerHash=env.DEMO_OWNER_HASH||'';
+const ownerKey=s=>'infin-owner-v1:'+createHash('sha256').update(s).digest('hex');
+const ownerCookie=req=>(req.headers.cookie||'').match(/(?:^|;\s*)__Host-infin-owner=([A-Za-z0-9_-]{43})(?:;|$)/)?.[1]||'';
+const ownerActive=async req=>!!ownerCookie(req)&&demoTTL()>0&&(await kv('EXISTS',ownerKey(ownerCookie(req))))===1;
+const issuedKey=(role,t)=>'infinv3:'+role+':issued:'+createHash('sha256').update(t).digest('hex');
+const issueLua="local n=tonumber(redis.call('GET',KEYS[1]) or '0'); if n>=30 then return 0 end; if not redis.call('SET',KEYS[2],'1','EX',ARGV[1],'NX') then return 0 end; redis.call('INCR',KEYS[1]); if n==0 then redis.call('EXPIRE',KEYS[1],86400) end; return 1";
+const claimIssuedLua="if redis.call('DEL',KEYS[1])~=1 then return 0 end; redis.call('SET',KEYS[2],'1','EX',ARGV[1]); return 1";
+const ownerCsp={'Content-Security-Policy':"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"};
+const ownerStyle="*{box-sizing:border-box}body{margin:0;background:#211710;color:#f8ecd5;font:16px/1.5 system-ui,sans-serif}main{max-width:780px;padding:16px;margin:auto}h1,h2,h3{font-family:Georgia,serif;color:#e8c484;font-weight:normal}h1{font-size:clamp(32px,8vw,52px);margin:8px 0}.brand{letter-spacing:.18em;color:#e8c484;font-size:12px}.head,section{border:1px solid #9b723d;background:#302219;border-radius:20px;padding:20px;margin:12px 0}.head{text-align:center;background:radial-gradient(ellipse at 50% 35%,#634723,#211710 70%)}.sig{font:40px Georgia,serif;letter-spacing:.04em;color:#e8c484}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px}.grid section{margin:0}.button,button{display:inline-block;min-height:44px;padding:11px 14px;background:#e8c484;color:#211710;border:0;border-radius:9px;font:inherit;font-weight:700;cursor:pointer;text-decoration:none;text-align:center}.secondary{background:#302219;color:#f5d69f;border:1px solid #a68a62}button:disabled{opacity:.5}input{width:100%;padding:10px;font:inherit;background:#211710;color:#f8ecd5;border:1px solid #80613d;border-radius:8px}a{color:#e8c484}.muted,small{color:#cdb89d;font-size:13px}.actions{display:flex;flex-wrap:wrap;gap:8px}.record{border-top:1px solid #80613d;padding:12px 0;display:flex;gap:10px;align-items:center}.record svg{width:72px;flex:none}.tag{border:1px solid #80613d;border-radius:20px;padding:4px 9px;color:#e8c484;font-size:12px}.notice{border-left:3px solid #e8c484;padding-left:12px}[hidden]{display:none!important}button:focus-visible,a:focus-visible,input:focus-visible{outline:2px solid white}";
+const escapeHtml=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+function indexRows(){
+ try {const raw=demoV3.client.html.match(/const R=(\[\[[\s\S]*?\]\]);/)[1];const rows=JSON.parse(raw);if(rows.length!==15||new Set(rows.map(r=>r[0])).size!==15||new Set(rows.map(r=>r[1])).size!==15)return [];return rows.map(r=>r.slice(0,3))}catch{return []}
+}
+function sigilDraft(code){return '<svg viewBox="0 0 120 100" aria-hidden="true"><g fill="none" stroke="#ad8050"><circle cx="60" cy="50" r="44"/><circle cx="60" cy="50" r="36" opacity=".6"/><path d="M5 50 Q60 10 115 50 Q60 90 5 50" opacity=".55"/></g><text x="60" y="58" font-family="serif" text-anchor="middle" fill="#eac47f" font-size="25">'+escapeHtml(code)+'</text></svg>'}
+function ownerLoginPage(){return '<!doctype html><html lang="bg"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>BULGARUS INFINITUM · Собственик</title><style>'+ownerStyle+'</style><main><div class="head"><div class="brand">BULGARUS GENESIS ∞</div><div class="sig">ⰀⰕⰎ</div><h1>INFINITUM</h1><p>Собственически портал</p></div><section><p>Личен вход на собственика. Не препращайте този адрес.</p><button id="login" disabled>Отвори портала</button><p id="status" role="status"></p></section></main><script>const b=document.querySelector("#login"),s=document.querySelector("#status"),t=location.hash.slice(1);b.disabled=!/^[A-Za-z0-9_-]{43}$/.test(t);if(b.disabled)s.textContent="Необходим е личният линк.";b.onclick=async()=>{b.disabled=true;try{const r=await fetch("/owner/login",{method:"POST",body:t});if(r.ok)location.replace("/owner");else{s.textContent=await r.text();b.disabled=false}}catch{s.textContent="Връзката прекъсна.";b.disabled=false}};</script></html>'}
+function ownerPage(){
+ const index=indexRows().map(r=>'<div class="record" data-recipe>'+sigilDraft(r[1])+'<div><b>'+escapeHtml(r[2])+'</b><br><span class="tag">'+escapeHtml(r[1])+'</span><small> · XMAS-2026-'+escapeHtml(r[0])+'</small></div></div>').join('');
+ return '<!doctype html><html lang="bg"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>BULGARUS INFINITUM · Портал</title><style>'+ownerStyle+'</style><main><div class="head"><div class="brand">BULGARUS GENESIS ∞</div><div class="sig">ⰀⰕⰎ</div><h1>INFINITUM</h1><p>Кулинарен Атлас · Управление на карти</p><span class="tag">Собственик · временен пилот</span></div><section class="notice"><b>Твоят преглед не използва поканите.</b><p class="muted">Издавай отделен линк за всеки получател. Не се извършват плащания или автоматично изпращане. Поканите са лични; активирай само на телефона на получателя.</p></section><div class="grid">'+['client','partner'].map(role=>'<section><div class="sig">'+(role==='client'?'ⰓⰅⰜ':'ⰒⰀⰓ')+'</div><h2>'+(role==='client'?'Клиентска карта':'Партньорска карта')+'</h2><p>'+(role==='client'?'15 рецепти, снимки, калкулации, списък за покупки, гост-готвач.':'15 рецепти, партньорски проценти и лицензионни пакети.')+'</p><div class="actions"><a class="button secondary" href="/owner/preview/'+role+'">Преглед</a><button data-issue="'+role+'">Нова покана</button></div><div id="invite-'+role+'" hidden><p><input readonly aria-label="Личен линк" id="url-'+role+'"></p><div class="actions"><button data-copy="'+role+'">Копирай</button><a class="button" id="viber-'+role+'" href="#">Viber</a><button class="secondary" data-share="'+role+'">Сподели</button></div></div></section>').join('')+'</div><p id="status" role="status" aria-live="polite"></p><section><h2>ⰓⰅⰜ · Индекс на изданието</h2><p>15 рецепти. Търси по име, кратък глаголически код или постоянен ID на изданието.</p><input id="search" placeholder="Търсене на рецепта или сигил" aria-label="Търси"><div>'+index+'</div><small>Това са работни знаци от съществуващите карти, не окончателните калиграфски лигатури.</small></section><section><h2>Функции на бъдещия GENESIS</h2><p>ADAPTIVA · лични профили и алергени<br>CULINA MARKET · менюта и доставки<br>DARZALAS · домашна осигуреност и официални препоръки<br>INFINITUM · общ Атлас и платени лицензи</p><span class="tag">Спецификация · не са внедрени в пилота</span></section><button id="logout" class="secondary">Изход от портала</button><p class="muted">Пилот до 26.12.2026 г. 00:00 ч. Българско време. Безплатното хранилище не гарантира постоянство при рестарт. Авторско демо, не официално издание на Zepter.</p></main><script>'+"const $=id=>document.getElementById(id);const msg=$('status');let issued={};function shareText(role){return 'BULGARUS INFINITUM · '+(role==='client'?'Коледно меню':'Партньорска карта')+'\\n'+issued[role]}async function request(path,body){const r=await fetch(path,{method:'POST',headers:{'Content-Type':'text/plain'},body});const s=await r.text();if(!r.ok)throw Error(s);return s}for(const b of document.querySelectorAll('[data-issue]'))b.onclick=async()=>{const role=b.dataset.issue;b.disabled=true;try{const token=await request('/owner/issue',role);if(!/^[A-Za-z0-9_-]{43}$/.test(token))throw Error('Невалидна покана');issued[role]=location.origin+'/demo/'+role+'#'+token;$('url-'+role).value=issued[role];$('invite-'+role).hidden=false;$('viber-'+role).href='viber://forward?text='+encodeURIComponent(shareText(role));msg.textContent='Издадена е нова лична покана. Избери получател във Viber.'}catch(e){msg.textContent=e.message}finally{b.disabled=false}};for(const b of document.querySelectorAll('[data-copy]'))b.onclick=async()=>{const role=b.dataset.copy;try{await navigator.clipboard.writeText(shareText(role));msg.textContent='Копирано за изпращане.'}catch{$('url-'+role).focus();$('url-'+role).select();msg.textContent='Копирай маркирания линк.'}};for(const b of document.querySelectorAll('[data-share]'))b.onclick=async()=>{const role=b.dataset.share;if(navigator.share){try{await navigator.share({text:shareText(role)})}catch{}}else{$('url-'+role).focus();$('url-'+role).select()}};$('logout').onclick=async()=>{try{await request('/owner/logout','');location.replace('/owner')}catch(e){msg.textContent=e.message}};const search=$('search');search.oninput=()=>{const q=search.value.toLowerCase();for(const el of document.querySelectorAll('[data-recipe]'))el.hidden=!el.textContent.toLowerCase().includes(q)};"+'</script></html>'
+}
+async function ownerRoute(req,res,path){
+ if(demoTTL()<=0)return send(res,410,'Пилотът е приключил.');
+ if(req.method==='GET'&&path==='/owner')return send(res,200,(await ownerActive(req))?ownerPage():ownerLoginPage(),'text/html; charset=utf-8',ownerCsp);
+ if(req.method==='POST'&&path==='/owner/login'){
+  const t=await small(req);
+  if(!/^[a-f0-9]{64}$/.test(ownerHash)||typeof t!=='string'||!/^[A-Za-z0-9_-]{43}$/.test(t)||!secretIs(createHash('sha256').update(t).digest('hex'),ownerHash))return send(res,403,'Невалиден личен линк.');
+  const s=mint(),ttl=Math.min(demoTTL(),86400);
+  await kv('SET',ownerKey(s),'1','EX',String(ttl));
+  return send(res,200,'ok','text/plain; charset=utf-8',{'Set-Cookie':'__Host-infin-owner='+s+'; Path=/; Max-Age='+ttl+'; Secure; HttpOnly; SameSite=Strict'});
+ }
+ if(!(await ownerActive(req)))return send(res,403,'Необходим е собственически вход.');
+ const role=path.match(/^\/owner\/preview\/(client|partner)$/)?.[1];
+ if(req.method==='GET'&&role){
+  const cfg=demoV3[role];if(!cfg.valid)return send(res,503,'Картата не е достъпна.');
+  const back='<div style="background:#211710;color:#e8c484;padding:12px;text-align:center">СОБСТВЕНИЧЕСКИ ПРЕГЛЕД · без активиране на покана · <a style="color:#e8c484" href="/owner">Към портала</a></div>';
+  return send(res,200,cfg.html.replace(/<body([^>]*)>/i,(_,a)=>'<body'+a+'>'+back),'text/html; charset=utf-8',ownerCsp);
+ }
+ if(req.method==='POST'&&path==='/owner/issue'){
+  const role=await small(req);if(!['client','partner'].includes(role)||!demoV3[role].valid)return send(res,400,'Невалидна карта.');
+  const t=mint();const n=await kv('EVAL',issueLua,'2','infin-owner:daily-issue',issuedKey(role,t),String(demoTTL()));
+  return n===1?send(res,201,t):send(res,429,'Дневният тестов лимит е достигнат.');
+ }
+ if(req.method==='POST'&&path==='/owner/logout'){
+  await kv('DEL',ownerKey(ownerCookie(req)));return send(res,200,'ok','text/plain; charset=utf-8',{'Set-Cookie':'__Host-infin-owner=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Strict'});
+ }
+ return send(res,404,'Не е намерено.');
+}
+
 http.createServer(async(req,res)=>{try{
 const path=req.url.split('?')[0];
+if(path==='/owner'||path.startsWith('/owner/'))return await ownerRoute(req,res,path);
 if(path.startsWith('/demo/'))return await demoRoute(req,res,path);if(req.method==='GET'){
 if(path==='/')return send(res,200,page,'text/html; charset=utf-8');
 if(path==='/activation.js')return send(res,200,js,'text/javascript; charset=utf-8');
